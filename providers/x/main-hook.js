@@ -12,7 +12,7 @@
   const earlyCaptureDiagnostics=[];
   function reportCapture(diagnostic) {
     try {
-      const value={version:'1.3.16',...diagnostic};
+      const value={version:'1.3.25',...diagnostic};
       if(!receiverReady){earlyCaptureDiagnostics.push(value);if(earlyCaptureDiagnostics.length>30)earlyCaptureDiagnostics.shift();}
       else post('SMZ_X_CAPTURE_DIAGNOSTIC',{diagnostic:value});
     } catch {}
@@ -37,29 +37,24 @@
   } catch {}
 
   const POST_SOURCE = 'simple-marugoto-zip';
-  // X本体の機能フラグを利用する旧UI互換オプション（初期値OFF）。
-  // Reactの内部構造はXが変更する可能性がある。取得できなければ何も変更せず、
-  // 新UIの収集処理へ任せる。Control Panel等との併用時も既存関数をチェーンする。
-  let revertProfileTabs = false;
+  // X本体や他拡張が選んだレイアウトを観察する。表示の切替は行わない。
   let lastReportedSplit = null;
   function inspectProfileLayout(forceReport = false) {
     if (typeof document === 'undefined') return;
     const root = document.getElementById('react-root');
     const first = root?.firstElementChild;
-    if (!first) return;
+    if (!first) {
+      // x-webには旧Reactルートがない。手動の差分収集でも動画だけで完了させない。
+      if (document.querySelector?.('script[src*="/x-web/"]') && (forceReport || lastReportedSplit !== true)) {
+        lastReportedSplit = true;
+        post('SMZ_X_PROFILE_LAYOUT', {split:true});
+      }
+      return;
+    }
     const propsKey = Object.keys(first).find((key) => key.startsWith('__reactProps'));
     const props = propsKey ? first[propsKey]?.children?.props?.children?.props : null;
     const switches = props?.contextProviderProps?.featureSwitches;
     if (typeof switches?.isTrue !== 'function') return;
-    if (revertProfileTabs && switches.isTrue.__smzProfileOverride !== true) {
-      const original = switches.isTrue;
-      const wrapper = function (flag, ...args) {
-        if (flag === 'responsive_web_profile_redesign_enabled') return false;
-        return original.call(this, flag, ...args);
-      };
-      wrapper.__smzProfileOverride = true;
-      switches.isTrue = wrapper;
-    }
     let split;
     try { split = switches.isTrue('responsive_web_profile_redesign_enabled') === true; }
     catch { return; }
@@ -71,7 +66,7 @@
       window.postMessage({ source: 'simple-marugoto-zip', type: 'SMZ_X_PROFILE_LAYOUT', split }, '*');
     }
   }
-  // XのReactツリー構築を待つ。設定がOFFならUIの観察のみで、副作用はない。
+  // XのReactツリー構築を待ち、レイアウトを観察する。
   if (typeof setInterval === 'function') {
     const profileCheck = setInterval(inspectProfileLayout, 500);
     setTimeout(() => clearInterval(profileCheck), 30000);
@@ -109,7 +104,6 @@
   window.addEventListener('message', (event) => {
     if (event.source !== window || event.data?.source !== POST_SOURCE) return;
     if (event.data.type === 'SMZ_X_UI_SETTINGS') {
-      revertProfileTabs = event.data.revertProfileTabs === true;
       inspectProfileLayout(true);
       return;
     }
@@ -136,6 +130,9 @@
       } else {
         enabled = true;
         receiverReady = event.data.deliveryReady !== false;
+        if (typeof event.data.controlId === 'string' && event.data.controlId.length <= 100) {
+          post('SMZ_X_CONTROL_READY',{controlId:event.data.controlId,collectionId,handle:targetHandle});
+        }
         if (!receiverReady) return;
         reportCapture({phase:'hook_ready'});
         for(const diagnostic of earlyCaptureDiagnostics){try{post('SMZ_X_CAPTURE_DIAGNOSTIC',{diagnostic});}catch{}}
@@ -145,6 +142,7 @@
         for (const batch of pendingBatches.values()) post('SMZ_X_MEDIA_BATCH', batch);
       }
       inspectProfileLayout(true);
+      if (enabled && receiverReady) void recoverInitialPage();
     }
   });
 
@@ -152,12 +150,18 @@
     if (!url) return false;
     // 新UIでGraphQLのoperation名が変わってもメディア投稿を見落とさない。
     // 収集対象ユーザーの認証・メディア検査はextractFromTweet側で別途行う。
-    return /\/i\/api\/graphql\//.test(url);
+    try {
+      const parsed = new URL(url, 'https://x.com');
+      return parsed.protocol === 'https:' && (
+        (['x.com', 'twitter.com'].includes(parsed.hostname) && /^\/i\/api\/graphql\//.test(parsed.pathname)) ||
+        (parsed.hostname === 'api.x.com' && /^\/graphql\//.test(parsed.pathname))
+      );
+    } catch { return false; }
   }
 
-  function beginRelevantRequest(requestUrl) {
+  function beginRelevantRequest(requestUrl, operation) {
     const requestId = `xreq_${Date.now()}_${++requestSequence}`;
-    reportCapture({phase:'request'});
+    reportCapture({phase:'request', ...(operation ? {operation} : {})});
     post('SMZ_X_REQUEST_START', { requestId, requestUrl });
     return requestId;
   }
@@ -216,6 +220,10 @@
   }
 
   function postedAtFromId(postId, legacy) {
+    if (Number.isSafeInteger(legacy?.created_at_ms) && legacy.created_at_ms > 0) {
+      const date = new Date(legacy.created_at_ms);
+      if (Number.isFinite(date.getTime())) return date.toISOString();
+    }
     if (legacy?.created_at) {
       const parsed = Date.parse(legacy.created_at);
       if (Number.isFinite(parsed)) return new Date(parsed).toISOString();
@@ -229,8 +237,7 @@
   }
 
   function extractFromTweet(tweet, operation, capture) {
-    const legacy = tweet?.legacy;
-    if (!legacy || typeof legacy !== 'object') return [];
+    const legacy = tweet?.legacy || {};
     const postId = String(legacy.id_str || tweet.rest_id || '');
     if (!/^\d+$/.test(postId)) return [];
     if (legacy.retweeted_status_id_str) {if(capture&&DIAGNOSTIC_POST_IDS.includes(postId))capture.targetReasons.add('retweet');return [];}
@@ -239,13 +246,13 @@
     if (targetHandle && author && author !== targetHandle) {if(capture){capture.authorRejectedCount++;if(DIAGNOSTIC_POST_IDS.includes(postId))capture.targetReasons.add('author_mismatch');}return [];}
     if (targetHandle && !author) {if(capture){capture.authorRejectedCount++;if(DIAGNOSTIC_POST_IDS.includes(postId))capture.targetReasons.add('missing_author');}return [];}
 
-    const media = legacy?.extended_entities?.media;
+    const media = Array.isArray(tweet?.media_entities2) ? tweet.media_entities2 : legacy?.extended_entities?.media;
     if (!Array.isArray(media) || !media.length) return [];
 
     const payloadKey = `${postId}:${targetHandle}`;
     if (!firstPayloadMediaCounts.has(payloadKey)) firstPayloadMediaCounts.set(payloadKey,media.length);
 
-    const postedAt = postedAtFromId(postId, legacy);
+    const postedAt = postedAtFromId(postId, tweet.details || legacy);
     const items = [];
 
     for (let i = 0; i < media.length; i++) {
@@ -279,6 +286,8 @@
         continue;
       }
 
+      // 動画の一部レスポンスにサムネイルだけ含まれても画像として確定しない。
+      if (entity.type === 'video' || entity.type === 'animated_gif') continue;
       const rawImage = entity.media_url_https || entity.media_url;
       if (!rawImage) continue;
       const image = buildImageVariants(rawImage);
@@ -318,9 +327,10 @@
     } catch {}
   }
 
-  function extractMedia(root, requestUrl, httpStatus = 200) {
+  function extractMedia(root, requestUrl, httpStatus = 200, operationOverride = null) {
     const op=String(requestUrl||'').split('?')[0].split('/').pop();
-    const operation=['UserMedia','UserTweets','TweetDetail','TweetResultByRestId','SearchTimeline'].includes(op)?op:'Other';
+    const operations=['UserMedia','UserTweets','TweetDetail','TweetResultByRestId','SearchTimeline','UserVideoTimeline','UserPhotosTimeline','InitialPage'];
+    const operation=operations.includes(operationOverride)?operationOverride:operations.includes(op)?op:'Other';
     const capture={phase:'response',operation,httpStatus,reason:'parsed',objectsSeen:0,tweetCandidates:0,noLegacyCount:0,noMediaCount:0,authorRejectedCount:0,duplicateCount:0,extractedCount:0,targetReasons:new Set()};
     const matchedPosts=new Set(),matchedAssets=new Set(),shapes=new Set();
     const items = [];
@@ -363,7 +373,7 @@
         }
       }
 
-      if (value.legacy?.extended_entities?.media && (value.rest_id || value.legacy?.id_str)) {
+      if ((Array.isArray(value.media_entities2) || value.legacy?.extended_entities?.media) && (value.rest_id || value.legacy?.id_str)) {
         items.push(...extractFromTweet(value,operation,capture));
       }
 
@@ -379,6 +389,114 @@
     reportCapture({...capture,objectsSeen:inspected,extractedCount:items.length,targetPostCount:matchedPosts.size,targetAssetCount:matchedAssets.size,
       targetPostIds:[...matchedPosts].join(','),targetAssetIds:[...matchedAssets].join(','),targetReasons:[...capture.targetReasons].join(','),shapeKeys:[...shapes].slice(0,3).join(';').slice(0,500)});
     return items;
+  }
+
+  // x-webの初期投稿はGraphQL通信ではなくHTMLストリーム内のJSON文字列で届く。
+  // JavaScript本体は実行せず、JSON文字列の二段階デコードだけを行う。
+  // 削除済みscriptもMutationRecordの参照から読める。値は永続化・ログ出力しない。
+  function captureStreamScript(script) {
+    if (!enabled || script?.tagName !== 'SCRIPT' || script.getAttribute('data-tsr-stream-part') === null) return;
+    const text = script.textContent || '';
+    if (text.length > 8 * 1024 * 1024 || !text.includes('media_entities2')) return;
+    let parsedCount = 0;
+    for (const match of text.matchAll(/"(?:\\.|[^"\\])*"/g)) {
+      const token = match[0];
+      if (!token.startsWith('"{') || !token.includes('media_entities2')) continue;
+      if (++parsedCount > 20) break;
+      let root;
+      try { root = JSON.parse(JSON.parse(token)); } catch { continue; }
+      if (!root?.data || typeof root.data !== 'object') continue;
+      const requestUrl = `https://x.com/${encodeURIComponent(targetHandle)}/media`;
+      const requestId = beginRelevantRequest(requestUrl, 'InitialPage');
+      try { queueBatch(extractMedia(root, requestUrl, 200, 'InitialPage'), requestUrl); }
+      finally { endRelevantRequest(requestId, requestUrl, 200); }
+    }
+  }
+
+  let initialPageAttempt = null;
+  async function recoverInitialPage() {
+    // document_startでも、HTMLストリームの自己削除scriptに間に合わない環境がある。
+    // 現在のメディアページだけを同一オリジンで一度読み直し、実行せずJSONを回収。
+    if (typeof location === 'undefined' || typeof document === 'undefined' ||
+        !document.querySelector?.('script[src*="/x-web/"]')) return;
+    let pageUrl;
+    try {
+      pageUrl = new URL(location.href);
+      if (pageUrl.protocol !== 'https:' || !['x.com','twitter.com'].includes(pageUrl.hostname) ||
+          pageUrl.pathname.toLowerCase() !== `/${targetHandle}/media`) return;
+      pageUrl.hash = '';
+    } catch { return; }
+    const generation = scopeGeneration;
+    const attempt = `${generation}:${targetHandle}:${pageUrl.href}`;
+    if (attempt === initialPageAttempt) return;
+    initialPageAttempt = attempt;
+    const requestUrl = pageUrl.href;
+    const requestId = beginRelevantRequest(requestUrl, 'InitialPage');
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timeout = controller && typeof setTimeout === 'function' ? setTimeout(() => controller.abort(), 15000) : null;
+    let status = 0;
+    try {
+      const response = await originalFetch.call(window, requestUrl, {
+        credentials:'same-origin', redirect:'error', cache:'no-store',
+        headers:{Accept:'text/html'}, ...(controller ? {signal:controller.signal} : {})
+      });
+      status = Number(response.status) || 0;
+      if (!enabled || generation !== scopeGeneration) return;
+      if (status === 429) {
+        post('SMZ_X_RATE_LIMIT', {resumeAt:rateLimitResumeAt(response.headers),requestUrl});
+        return;
+      }
+      if (status === 401 || status === 403) {
+        post('SMZ_X_AUTH_ERROR', {status,requestUrl});
+        return;
+      }
+      if (!response.ok || !response.headers?.get('content-type')?.includes('text/html')) throw new Error('initial_page_response');
+      const maxBytes = 8 * 1024 * 1024;
+      let html;
+      if (response.body?.getReader && typeof TextDecoder === 'function') {
+        const reader = response.body.getReader(), decoder = new TextDecoder();
+        let bytes = 0; const chunks = [];
+        try {
+          while (true) {
+            const part = await reader.read();
+            if (part.done) break;
+            bytes += part.value.byteLength;
+            if (bytes > maxBytes || !enabled || generation !== scopeGeneration) {
+              await reader.cancel();throw new Error('initial_page_limit_or_stale');
+            }
+            chunks.push(decoder.decode(part.value,{stream:true}));
+          }
+          chunks.push(decoder.decode());html = chunks.join('');
+        } finally { reader.releaseLock(); }
+      } else html = await response.text();
+      if (!enabled || generation !== scopeGeneration || html.length > maxBytes) return;
+      for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+        if (!/\bdata-tsr-stream-part(?:\s|=|$)/i.test(match[1])) continue;
+        captureStreamScript({tagName:'SCRIPT',getAttribute:()=>'',textContent:match[2]});
+      }
+    } catch {
+      if (enabled && generation === scopeGeneration) reportCapture({phase:'response',httpStatus:status,reason:'parse_error'});
+    } finally {
+      if (timeout !== null) clearTimeout(timeout);
+      if (generation === scopeGeneration) endRelevantRequest(requestId, requestUrl, status);
+    }
+  }
+
+  if (typeof MutationObserver === 'function' && typeof document !== 'undefined') {
+    const streamObserver = new MutationObserver(records => {
+      for (const record of records) {
+        if (record.type === 'characterData') captureStreamScript(record.target.parentElement);
+        for (const node of record.addedNodes || []) {
+          if (node.tagName === 'SCRIPT') captureStreamScript(node);
+          else if (node.nodeType === 3) captureStreamScript(node.parentElement);
+          else if (typeof node.querySelectorAll === 'function') {
+            for (const script of node.querySelectorAll('script[data-tsr-stream-part]')) captureStreamScript(script);
+          }
+        }
+      }
+    });
+    streamObserver.observe(document, {childList:true, subtree:true, characterData:true});
+    for (const script of document.querySelectorAll('script[data-tsr-stream-part]')) captureStreamScript(script);
   }
 
   function rateLimitResumeAt(headers) {

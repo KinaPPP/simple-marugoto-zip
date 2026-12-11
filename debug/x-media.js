@@ -4,7 +4,7 @@
   function normalize(raw) {
     if (!raw || typeof raw !== 'object' || !['extracted','duplicate_post','alternate_shape'].includes(raw.phase)) return null;
     if (!validId(raw.postId) && !(raw.phase === 'alternate_shape' && raw.postId === null)) return null;
-    const operations=['UserMedia','UserTweets','TweetDetail','TweetResultByRestId','SearchTimeline','Other'];
+    const operations=['UserMedia','UserTweets','TweetDetail','TweetResultByRestId','SearchTimeline','Other','UserVideoTimeline','UserPhotosTimeline','InitialPage'];
     const result = {postId:raw.postId,phase:raw.phase,operation:operations.includes(raw.operation)?raw.operation:'Other'};
     for (const field of countFields) {
       const value = raw[field];
@@ -61,7 +61,7 @@
     if(!raw||!['hook_ready','content_ready','request','response'].includes(raw.phase))return null;
     const result={phase:raw.phase};
     if(typeof raw.version==='string'&&/^\d+\.\d+\.\d+$/.test(raw.version)&&raw.version.length<20)result.version=raw.version;
-    if(['UserMedia','UserTweets','TweetDetail','TweetResultByRestId','SearchTimeline','Other'].includes(raw.operation))result.operation=raw.operation;
+    if(['UserMedia','UserTweets','TweetDetail','TweetResultByRestId','SearchTimeline','Other','UserVideoTimeline','UserPhotosTimeline','InitialPage'].includes(raw.operation))result.operation=raw.operation;
     if(['parsed','parse_error','http_error','network_error'].includes(raw.reason))result.reason=raw.reason;
     for(const key of ['objectsSeen','tweetCandidates','noLegacyCount','noMediaCount','authorRejectedCount','duplicateCount','extractedCount','targetPostCount','targetAssetCount','httpStatus']) {
       if(raw[key]!==undefined){if(!Number.isSafeInteger(raw[key])||raw[key]<0||raw[key]>200000)return null;result[key]=raw[key];}

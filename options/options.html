@@ -29,6 +29,14 @@
         <span class="service-count">3サービス対応</span>
       </section>
 
+      <section class="service-card" aria-labelledby="directoryPickerTitle">
+        <div class="service-card-head"><div><h2 id="directoryPickerTitle">保存先の選択</h2><p>X・Bluesky・Threads共通</p></div></div>
+        <div class="service-settings">
+          <label class="x-option"><input type="checkbox" id="popupDirectDirectory" checked> ポップアップから直接フォルダを選ぶ（標準）</label>
+          <p class="muted option-note">［変更］から直接選択します。Chrome 159で動作確認済みです。動作が不安定な場合はOFFにすると、予備の別タブ方式へ切り替わります。「常に許可」が出た場合は選択すると再起動後も使いやすくなります。</p>
+          <p class="feedback" id="directoryPickerFeedback" role="status" aria-live="polite"></p>
+        </div>
+      </section>
       <section class="service-card service-x" aria-labelledby="xServiceTitle">
         <div class="service-card-head">
           <div><h2 id="xServiceTitle">X</h2><p>Chromeのログインを利用</p></div>
@@ -39,10 +47,6 @@
             画像／動画に分かれた新UIから収集する（推奨）
           </label>
           <p class="muted option-note">自動収集では動画と画像を順番に確認して同一アカウントへまとめます。手動収集では必要なページを手動で切り替えてください。</p>
-          <label class="x-option"><input type="checkbox" id="xRevertProfileTabs">
-            Xのプロフィールタブを旧表示に戻す（通常OFF）
-          </label>
-          <p class="muted option-note">X本体の表示にも影響します。Control Panel for Twitterの同種設定を使っている場合はOFFのままで構いません。</p>
           <p class="feedback" id="xOptionsFeedback" role="status" aria-live="polite"></p>
         </div>
       </section>

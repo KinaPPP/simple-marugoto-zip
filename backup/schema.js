@@ -254,7 +254,7 @@
       // 明示的に「自動」を選んだユーザーの保存設定は変更しない。
       collectionMode: v?.collectionMode === 'auto' ? 'auto' : 'manual',
       xSplitMedia: v?.xSplitMedia !== false,
-      xRevertProfileTabs: v?.xRevertProfileTabs === true
+      popupDirectDirectory: v?.popupDirectDirectory !== false
     };
   }
   function accountEnvelope(current, previous = null, source = {}) {

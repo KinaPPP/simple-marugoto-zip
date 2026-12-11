@@ -63,25 +63,30 @@
   });
   void initOptionsTabs();
   const xSplitCheckbox = $('xSplitMedia');
-  const xRevertCheckbox = $('xRevertProfileTabs');
+  const directDirectoryCheckbox = $('popupDirectDirectory');
   const xFeedback = $('xOptionsFeedback');
   async function loadXUiSettings() {
     const storage = await chrome.storage.local.get(X_SETTINGS_KEY);
     xSplitCheckbox.checked = storage[X_SETTINGS_KEY]?.xSplitMedia !== false;
-    xRevertCheckbox.checked = storage[X_SETTINGS_KEY]?.xRevertProfileTabs === true;
+    directDirectoryCheckbox.checked = storage[X_SETTINGS_KEY]?.popupDirectDirectory !== false;
   }
   async function saveXUiSettings() {
     const saved = await chrome.storage.local.get(X_SETTINGS_KEY);
     await chrome.storage.local.set({ [X_SETTINGS_KEY]: {
       ...(saved[X_SETTINGS_KEY] || {}),
-      xSplitMedia: xSplitCheckbox.checked,
-      xRevertProfileTabs: xRevertCheckbox.checked
+      xSplitMedia: xSplitCheckbox.checked
     } });
     report(xFeedback, '保存しました。Xのタブを再読み込みすると反映されます。');
   }
   void loadXUiSettings().catch((error) => report(xFeedback, error.message, true));
   xSplitCheckbox.addEventListener('change', () => void saveXUiSettings().catch((error) => report(xFeedback, error.message, true)));
-  xRevertCheckbox.addEventListener('change', () => void saveXUiSettings().catch((error) => report(xFeedback, error.message, true)));
+  directDirectoryCheckbox.addEventListener('change', () => {
+    void (async()=>{
+      const saved=await chrome.storage.local.get(X_SETTINGS_KEY);
+      await chrome.storage.local.set({[X_SETTINGS_KEY]:{...(saved[X_SETTINGS_KEY]||{}),popupDirectDirectory:directDirectoryCheckbox.checked}});
+      report($('directoryPickerFeedback'),'保存しました。ポップアップを開き直すと反映されます。');
+    })().catch(error=>report($('directoryPickerFeedback'),error.message,true));
+  });
 
 
   function report(element, text, error = false) {

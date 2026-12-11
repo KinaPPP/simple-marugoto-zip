@@ -3,6 +3,8 @@
   // 同じタブへ二重注入されてもイベントリスナーやスクロール処理を重複させない。
   if (globalThis.__SMZ_X_CONTENT_INSTALLED__) return;
   globalThis.__SMZ_X_CONTENT_INSTALLED__ = true;
+  // 廃止した表示用サムネイルの一時記録だけを片付ける。収集・保存状態は触らない。
+  try { sessionStorage.removeItem('smz_x_merged_thumbnails_v1'); } catch {}
 
   const POST_SOURCE = 'simple-marugoto-zip';
   const RESERVED = new Set([
@@ -33,18 +35,20 @@
   // sessionStorage上の段階は同一タブ内だけに残し、アカウント・ジョブIDが変われば無視する。
   const UI_SETTINGS_KEY = 'smz_user_settings_v1';
   const SPLIT_STAGE_KEY = 'smz_x_split_collection_stage';
-  let uiSettings = { xSplitMedia: true, xRevertProfileTabs: false };
+  const PROFILE_BOOTSTRAP_KEY = 'smz_x_profile_bootstrap';
+  let uiSettings = { xSplitMedia: true };
   let splitLayout = null; // Xの実効フラグ。Control Panelによる旧UI化も検出する。
   let successfulPageResponses = 0;
+  let pageMediaReceivedCount = 0;
   let startGeneration = 0;
   const writingBatches = new Set();
   let lastDomPosts = '';
+  let navigationAck = null;
+  let navigationSequence = 0;
   const uiSettingsReady = chrome.storage?.local?.get ? chrome.storage.local.get(UI_SETTINGS_KEY).then((storage) => {
     const source = storage?.[UI_SETTINGS_KEY] || {};
-    uiSettings = { xSplitMedia: source.xSplitMedia !== false,
-      xRevertProfileTabs: source.xRevertProfileTabs === true };
-    window.postMessage({ source: 'simple-marugoto-zip', type: 'SMZ_X_UI_SETTINGS',
-      revertProfileTabs: uiSettings.xRevertProfileTabs }, '*');
+    uiSettings = { xSplitMedia: source.xSplitMedia !== false };
+    window.postMessage({ source: 'simple-marugoto-zip', type: 'SMZ_X_UI_SETTINGS' }, '*');
   }).catch(() => {}) : null;
 
   function getSplitStage() {
@@ -66,6 +70,118 @@
   }
   function currentRouteIsPhoto() {
     return /(?:^|[?&])filter=photo(?:&|$)/.test(String(location.search || ''));
+  }
+
+  function isXWebPage() {
+    return !!document.querySelector?.('script[src*="/x-web/"]');
+  }
+
+  function startThroughProfile(handle, phase = 'videos') {
+    if (!activeCollectionId) return false;
+    try {
+      sessionStorage.setItem(PROFILE_BOOTSTRAP_KEY, JSON.stringify({
+        handle:handle.toLowerCase(),collectionId:activeCollectionId,phase,at:Date.now()
+      }));
+    } catch { return false; }
+    // プロフィールで新しいRelay環境を作り、X自身のタブ操作で初回APIを発生させる。
+    location.href = `https://x.com/${encodeURIComponent(handle)}`;
+    return true;
+  }
+
+  async function armHookForNavigation() {
+    const controlId = `nav_${Date.now()}_${++navigationSequence}`;
+    await new Promise((resolve,reject) => {
+      const timeout = setTimeout(() => {
+        if (navigationAck?.controlId === controlId) navigationAck = null;
+        reject(new Error('capture_not_ready'));
+      },5000);
+      navigationAck = {controlId,handle:activeHandle.toLowerCase(),collectionId:activeCollectionId,
+        resolve(){clearTimeout(timeout);resolve();},reject(){clearTimeout(timeout);reject(new Error('navigation_cancelled'));}};
+      setHook(true,activeHandle,{deliveryReady:false,controlId});
+    });
+  }
+
+  async function clickXMediaTab(handle, phase, generation) {
+    const current = () => {
+      if (generation !== startGeneration || activeHandle?.toLowerCase() !== handle.toLowerCase()) throw new Error('navigation_cancelled');
+      const target = parseTarget();
+      if (!target || target.handle.toLowerCase() !== handle.toLowerCase()) throw new Error('navigation_cancelled');
+    };
+    const wait = async predicate => {
+      const deadline = Date.now() + 12000;
+      while (Date.now() < deadline) {
+        current();const value = predicate();if (value) return value;
+        await new Promise(resolve => setTimeout(resolve,150));
+      }
+      throw new Error('Xのメディアタブの読み込みを確認できません');
+    };
+    const tabs = () => Array.from(document.querySelectorAll('[role="tab"]'));
+    // Xは幅計算用の非表示ラベルを併記する（textContentは「メディアメディア」）。
+    // 利用者に見えているラベルで照合し、補助文字をタブ名へ混ぜない。
+    const label = node => String(node.innerText ?? node.textContent ?? '').trim();
+    const videoNames = ['動画','Videos','Video'];
+    const photoNames = ['画像','写真','Photos','Images'];
+    let tab = await wait(() => document.readyState !== 'loading' && tabs().find(node =>
+      ['メディア','Media',...videoNames,...photoNames].includes(label(node))));
+    current();
+    if (tab.getAttribute('aria-selected') !== 'true') {
+      tab.click();
+      // SSR要素のクリックがhydrate前に無効になった場合だけ、新しい要素で再試行。
+      let retried = false;
+      const clickedAt = Date.now();
+      await wait(() => {
+        if (parseTarget()?.isMediaPage) return true;
+        const replacement = tabs().find(node => ['メディア','Media',...videoNames,...photoNames].includes(label(node)));
+        if (!retried && replacement && replacement !== tab && Date.now()-clickedAt > 600) {
+          retried = true;tab = replacement;tab.click();
+        }
+        return false;
+      });
+    }
+    await wait(() => parseTarget()?.isMediaPage);
+    if ((phase === 'photos') !== currentRouteIsPhoto()) {
+      tab = await wait(() => tabs().find(node => node.getAttribute('aria-selected') === 'true' &&
+        [...videoNames,...photoNames,'メディア','Media'].includes(label(node))));
+      tab.click();
+      const names = phase === 'photos' ? photoNames : videoNames;
+      const item = await wait(() => Array.from(document.querySelectorAll('[role="menuitemradio"]')).find(node => names.includes(label(node))));
+      current();item.click();
+      await wait(() => parseTarget()?.isMediaPage && (phase === 'photos') === currentRouteIsPhoto());
+    }
+  }
+
+  async function resumeProfileBootstrap() {
+    let pending;
+    try { pending = JSON.parse(sessionStorage.getItem(PROFILE_BOOTSTRAP_KEY) || 'null'); } catch { return false; }
+    if (!pending) return false;
+    const target = parseTarget();
+    if (!target || target.isMediaPage || target.handle.toLowerCase() !== pending.handle ||
+        !Number.isFinite(pending.at) || Date.now()-pending.at > 60000 || Date.now() < pending.at) {
+      sessionStorage.removeItem(PROFILE_BOOTSTRAP_KEY);return false;
+    }
+    const generation = ++startGeneration;
+    const result = await chrome.runtime.sendMessage({type:'SMZ_GET_COLLECTION',platform:'x',handle:target.handle});
+    if (generation !== startGeneration) return true;
+    if (result?.state?.status !== 'collecting' || result.isCollectionTab === false || result.state.collectionId !== pending.collectionId) {
+      sessionStorage.removeItem(PROFILE_BOOTSTRAP_KEY);return true;
+    }
+    activeHandle = target.handle;activeCollectionId = pending.collectionId;
+    try {
+      // プロフィールの初期投稿を収集対象へ混ぜず、タブ操作後の応答だけを待ち受ける。
+      setHook(false,activeHandle);
+      await armHookForNavigation();
+      await clickXMediaTab(activeHandle,pending.phase === 'photos' ? 'photos' : 'videos',generation);
+      if (generation !== startGeneration) return true;
+      sessionStorage.removeItem(PROFILE_BOOTSTRAP_KEY);
+      await startCollecting(activeHandle,{resetPosition:true,skipLargeWarning:pending.phase === 'photos',
+        mode:result.state.collectionMode,baselinePostId:result.state.repairMode ? null : result.state.deltaBaselinePostId});
+    } catch {
+      if (generation !== startGeneration) return true;
+      sessionStorage.removeItem(PROFILE_BOOTSTRAP_KEY);stopLocal({clearMarker:false});
+      await chrome.runtime.sendMessage({type:'SMZ_COLLECTION_ERROR',platform:'x',handle:target.handle,collectionId:pending.collectionId,
+        reloadRequired:true,error:'Xのメディアタブへの切替を確認できません。収集を再開してください。'});
+    }
+    return true;
   }
 
 
@@ -104,7 +220,7 @@
     } catch {}
   }
 
-  function setHook(enabled, handle = activeHandle, { deliveryReady = true, preservePending = false } = {}) {
+  function setHook(enabled, handle = activeHandle, { deliveryReady = true, preservePending = false, controlId = null } = {}) {
     window.postMessage({
       source: POST_SOURCE,
       type: 'SMZ_X_CONTROL',
@@ -112,11 +228,12 @@
       handle: handle || '',
       collectionId: activeCollectionId || '',
       deliveryReady,
-      preservePending
+      preservePending,
+      controlId
     }, '*');
     if(enabled && activeHandle && activeCollectionId) {
       try {chrome.runtime.sendMessage({type:'SMZ_X_CAPTURE_DIAGNOSTIC',handle:activeHandle,collectionId:activeCollectionId,
-        diagnostic:{phase:'content_ready',version:'1.3.16'}})?.catch?.(()=>{});} catch {}
+        diagnostic:{phase:'content_ready',version:'1.3.25'}})?.catch?.(()=>{});} catch {}
     }
   }
 
@@ -164,6 +281,7 @@
     networkSeenAfterLastScroll = false;
     lastReportedPhase = null;
     successfulPageResponses = 0;
+    pageMediaReceivedCount = 0;
     lastDomPosts = '';
   }
 
@@ -186,6 +304,7 @@
 
   function stopLocal({ clearMarker = true } = {}) {
     startGeneration++;
+    if (navigationAck) {const waiter=navigationAck;navigationAck=null;waiter.reject();}
     running = false;
     clearTimer();
     clearDeltaTimer();
@@ -199,12 +318,12 @@
 
   function parseLocalizedMediaCount(text) {
     const source = String(text || '').replace(/\u00a0/g, ' ');
-    const jaMan = source.match(/([\d,.]+)\s*万\s*件の画像と動画/);
+    const jaMan = source.match(/([\d,.]+)\s*万\s*(?:件の画像と動画|写真または動画)/);
     if (jaMan) {
       const n = Number(jaMan[1].replace(/,/g, ''));
       if (Number.isFinite(n)) return Math.round(n * 10000);
     }
-    const ja = source.match(/([\d,]+)\s*件の画像と動画/);
+    const ja = source.match(/([\d,]+)\s*(?:件の画像と動画|写真または動画)/);
     if (ja) {
       const n = Number(ja[1].replace(/,/g, ''));
       if (Number.isFinite(n)) return Math.round(n);
@@ -264,11 +383,33 @@
     const collectionId = activeCollectionId;
     if (uiSettingsReady) await uiSettingsReady;
     const stage = getSplitStage();
+    // 一覧に投稿が見えているのに抽出0件なら、空のページとして次へ進めない。
+    // 無関係なGraphQLが200でも、メディア取得成功の証拠にはならない。
+    if (endOfFeed && pageMediaReceivedCount === 0 && lastDomPosts) {
+      stopLocal({clearMarker:false});
+      await chrome.runtime.sendMessage({type:'SMZ_COLLECTION_ERROR',platform:'x',handle,collectionId,
+        reloadRequired:true,error:'Xの一覧には投稿がありますが、画像・動画の取得を確認できません。収集を再開してください。'});
+      return;
+    }
     // デフォルトの新UIで動画と画像を別々に収集。旧UIと判定できたら二度巡回しない。
     if (endOfFeed && collectionMode === 'auto' && uiSettings.xSplitMedia &&
         stage?.phase !== 'photos' && splitLayout !== false) {
       saveSplitStage('photos');
       stopLocal({ clearMarker: false });
+      if (isXWebPage()) {
+        const generation = startGeneration;
+        try {
+          await armHookForNavigation();
+          await clickXMediaTab(handle,'photos',generation);
+          if (generation !== startGeneration) return;
+          await startCollecting(handle,{resetPosition:true,skipLargeWarning:true,mode:'auto',baselinePostId:deltaBaselinePostId});
+        } catch {
+          if (generation !== startGeneration) return;
+          await chrome.runtime.sendMessage({type:'SMZ_COLLECTION_ERROR',platform:'x',handle,collectionId,
+            reloadRequired:true,error:'Xの画像タブへの切替を確認できません。収集を再開してください。'});
+        }
+        return;
+      }
       location.href = `https://x.com/${encodeURIComponent(handle)}/media?filter=photo`;
       return;
     }
@@ -444,6 +585,8 @@
     // page the user currently happens to be viewing, is authoritative.
     const desiredPhase = options.collectionMode !== 'manual' && uiSettings.xSplitMedia
       ? (stage?.phase === 'photos' ? 'photos' : 'videos') : null;
+    if (isXWebPage() && options.forceReload && !options.automatic &&
+        startThroughProfile(handle,desiredPhase || (currentRouteIsPhoto() ? 'photos' : 'videos'))) return;
     const wrongPhase = desiredPhase === 'photos' ? !currentRouteIsPhoto()
       : desiredPhase === 'videos' ? currentRouteIsPhoto() : false;
     if (!target || target.handle.toLowerCase() !== handle.toLowerCase() || !target.isMediaPage || wrongPhase) {
@@ -486,6 +629,13 @@
 
   window.addEventListener('message', async (event) => {
     if (event.source !== window || event.data?.source !== POST_SOURCE) return;
+    if (event.data.type === 'SMZ_X_CONTROL_READY') {
+      if (navigationAck && navigationAck.controlId === event.data.controlId &&
+          navigationAck.collectionId === event.data.collectionId && navigationAck.handle === event.data.handle) {
+        const waiter=navigationAck;navigationAck=null;waiter.resolve();
+      }
+      return;
+    }
     if (event.data.type === 'SMZ_X_PROFILE_LAYOUT') {
       splitLayout = event.data.split === true;
       return;
@@ -559,6 +709,7 @@
         });
         if (!running || activeHandle !== handle || activeCollectionId !== collectionId) return;
         if (result?.ok && result.accepted === true && batchId) {
+          pageMediaReceivedCount += items.length;
           window.postMessage({source:POST_SOURCE,type:'SMZ_X_BATCH_ACK',batchId,collectionId}, '*');
         } else if (batchId) {
           throw new Error('収集データの登録を確認できません。再開して再取得してください。');
@@ -700,6 +851,7 @@
 
   // ページ遷移/再読み込み後に、background側で収集中なら自動継続する。
   (async () => {
+    if (await resumeProfileBootstrap()) return;
     const target = parseTarget();
     if (!target?.isMediaPage) return;
     const generation = startGeneration;

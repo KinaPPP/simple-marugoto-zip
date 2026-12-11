@@ -1,4 +1,8 @@
 const SETTINGS_KEY = 'smz_user_settings_v1';
+const popupVersionEl = document.getElementById('popupVersion');
+if (popupVersionEl && typeof chrome.runtime.getManifest === 'function') {
+  popupVersionEl.textContent = `v${chrome.runtime.getManifest().version}`;
+}
 const DEFAULT_SETTINGS = Object.freeze({
   includeImages: true,
   includeVideos: true,
@@ -6,7 +10,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   downloadLimit: '5',
   collectionMode: 'manual',
   xSplitMedia: true,
-  xRevertProfileTabs: false
+  popupDirectDirectory: true
 });
 
 const RESERVED = new Set([
@@ -48,7 +52,7 @@ let target = null;
 let state = null;
 let pollTimer = null;
 let settingsReady = false;
-let xUiSettings = { xSplitMedia: true, xRevertProfileTabs: false };
+let xUiSettings = { xSplitMedia: true, popupDirectDirectory: true };
 let pendingConfirmation = null;
 let preferredCollectionMode = 'manual';
 let manualFinishBusy = false;
@@ -74,7 +78,7 @@ function getCurrentSettings() {
 function applySettings(settings) {
   const value = { ...DEFAULT_SETTINGS, ...(settings || {}) };
   preferredCollectionMode = value.collectionMode === 'manual' ? 'manual' : 'auto';
-  xUiSettings = { xSplitMedia: value.xSplitMedia !== false, xRevertProfileTabs: value.xRevertProfileTabs === true };
+  xUiSettings = { xSplitMedia: value.xSplitMedia !== false, popupDirectDirectory: value.popupDirectDirectory !== false };
   els.includeImages.checked = value.includeImages !== false;
   els.includeVideos.checked = value.includeVideos !== false;
 
@@ -184,6 +188,35 @@ async function openSaveDirectoryTab(expectedKey = currentSaveDirectoryInfo()?.ke
   await chrome.tabs.create({url:chrome.runtime.getURL('archive/directory.html') + '?' + params});
 }
 
+async function chooseDirectDirectory(expectedKey = currentSaveDirectoryInfo()?.key || null) {
+  const platform=target?.platform, handle=target?.handle, collectionId=state?.collectionId;
+  if (!collectionId || !platform || !handle || archiveIsRunning() || ['collecting','awaiting_confirmation'].includes(state?.status)) throw new Error('収集・ZIP保存を停止してから保存先を選択してください');
+  let candidateKey=null,commitAttempted=false,rejected=false;
+  globalThis.SMZDirectoryTrace?.emit('popup.picker.before',{expectedKey,collectionId});
+  try {
+    // ユーザー操作を維持するため、IDBやruntime通信をawaitする前に呼ぶ。
+    const picked=await window.showDirectoryPicker({id:'simple-marugoto-zip-save-folder',mode:'readwrite',startIn:'downloads'});
+    candidateKey=`archive-directory:change-${crypto.randomUUID()}`;
+    globalThis.SMZDirectoryTrace?.emit('popup.picker.returned',{directoryKey:candidateKey,directoryName:picked.name});
+    await globalThis.SMZFileSystem.setHandle(candidateKey,picked);
+    commitAttempted=true;
+    const result=await chrome.runtime.sendMessage({type:'SMZ_COMMIT_POPUP_SAVE_DIRECTORY',platform,handle,collectionId,
+      saveDirectoryKey:expectedKey,candidateKey});
+    rejected=result?.ok===false;
+    globalThis.SMZDirectoryTrace?.emit('popup.directory.commit.result',{ok:result?.ok===true,directoryKey:candidateKey,directoryName:result?.saveDirectoryName||null});
+    if(result?.ok!==true)throw new Error(result?.error||'保存先の確定結果を確認できません。画面を開き直してください');
+    const committedKey=result.state?.archive?.saveDirectoryKey || result.state?.preferredSaveDirectoryKey || null;
+    if(result.state?.collectionId!==collectionId || committedKey!==candidateKey)throw new Error('保存先の確定状態が一致しません。画面を開き直してください');
+    collectionViewRevision++;state=result.state;
+    return {saveMode:'directory',saveDirectoryKey:candidateKey,saveDirectoryName:result.saveDirectoryName,committedSaveDirectoryKey:candidateKey};
+  } catch(error) {
+    globalThis.SMZDirectoryTrace?.failure('popup.picker.failed',error,{expectedKey,directoryKey:candidateKey});
+    // 応答消失時は既に確定した可能性があるので候補を消さない。
+    if(candidateKey && (!commitAttempted || rejected)){try{await globalThis.SMZFileSystem.removeHandle(candidateKey);}catch{}}
+    throw error;
+  }
+}
+
 async function prepareSaveDestination() {
   const fs = globalThis.SMZFileSystem;
   if (!fs || !('showDirectoryPicker' in window)) {
@@ -206,6 +239,10 @@ async function prepareSaveDestination() {
     }
   }
   globalThis.SMZDirectoryTrace?.emit('popup.destination.reselect', {directoryKey:existingKey,pauseReason:state?.archive?.pauseReason||null});
+  if (xUiSettings.popupDirectDirectory) {
+    try {return await chooseDirectDirectory(existingKey);}
+    catch(error){if(error?.name==='AbortError')return {cancelled:true};throw error;}
+  }
   await openSaveDirectoryTab(existingKey);
   return {needsDirectorySelection:true};
 }
@@ -405,8 +442,11 @@ function render() {
   const selectedMediaCount = (els.includeImages.checked ? Number(state?.counts?.images || 0) : 0)
     + (els.includeVideos.checked ? Number(state?.counts?.videos || 0) : 0);
   const emptySelection = !!state && ['paused','complete'].includes(state.status) && selectedMediaCount === 0;
+  const collectedMediaCount = Number(state?.counts?.images || 0) + Number(state?.counts?.videos || 0);
   els.mediaHint.textContent = emptySelection
-    ? '選択したメディアは0件です。画像・動画のチェックを変更してください。'
+    ? collectedMediaCount === 0
+      ? '取得済みのメディアはありません。上の収集状況を確認してください。'
+      : '選択したメディアは0件です。画像・動画のチェックを変更してください。'
     : '画像は原寸を優先。動画にはアニメーションGIFを含みます。';
   els.mediaHint.classList.toggle('empty-selection', emptySelection);
 
@@ -871,9 +911,13 @@ async function changeSaveDirectory() {
   directoryChangePending = true;
   collectionViewRevision++;
   try {
-    await openSaveDirectoryTab();
+    if (xUiSettings.popupDirectDirectory) {
+      const destination=await chooseDirectDirectory();
+      setStatusFeedback(`保存先を「${destination.saveDirectoryName}」に変更しました。次のZIPから使用します。`);
+    } else await openSaveDirectoryTab();
   } catch (error) {
-    setStatusFeedback(error?.message || '保存先変更の画面を開けませんでした', true);
+    setStatusFeedback(error?.name==='AbortError' ? 'フォルダ選択が中断されました。保存先は変更していません。' :
+      error?.message || '保存先を変更できませんでした', error?.name!=='AbortError');
   } finally {
     directoryChangePending = false;
     render();
@@ -919,7 +963,7 @@ async function startArchive() {
     const result = await chrome.runtime.sendMessage({
       type:'SMZ_START_ARCHIVE',
       traceId,
-      expectedSaveDirectoryKey,
+      expectedSaveDirectoryKey: destination.committedSaveDirectoryKey || expectedSaveDirectoryKey,
       platform:target.platform,
       handle:target.handle,
       selection:{ images:els.includeImages.checked, videos:els.includeVideos.checked },

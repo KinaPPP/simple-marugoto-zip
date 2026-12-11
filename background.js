@@ -1949,11 +1949,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         break;
       }
 
+      case 'SMZ_COMMIT_POPUP_SAVE_DIRECTORY':
       case 'SMZ_COMMIT_SAVE_DIRECTORY':
       case 'SMZ_CHANGE_SAVE_DIRECTORY': {
-        const stagedChange = message.type === 'SMZ_COMMIT_SAVE_DIRECTORY';
+        const popupCommit = message.type === 'SMZ_COMMIT_POPUP_SAVE_DIRECTORY';
+        const stagedChange = popupCommit || message.type === 'SMZ_COMMIT_SAVE_DIRECTORY';
         globalThis.SMZDirectoryTrace?.emit('directory.commit.request', {traceId:message.traceId,expectedKey:message.saveDirectoryKey,newKey:message.candidateKey});
-        if (stagedChange) {
+        if (popupCommit) {
+          if (sender.url !== chrome.runtime.getURL('popup/popup.html') || typeof message.collectionId !== 'string' || !message.collectionId) throw new Error('ポップアップの収集状態を確認できません');
+        } else if (stagedChange) {
           if (sender.url?.split('?')[0] !== chrome.runtime.getURL('archive/directory.html')) throw new Error('保存先選択画面から操作してください');
         } else if (sender.url !== chrome.runtime.getURL('popup/popup.html')) throw new Error('ポップアップから操作してください');
         const platform = ['x','bluesky','threads'].includes(message.platform) ? message.platform : 'x';
@@ -1972,6 +1976,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const outcome = await withArchiveStartLock(() => withCollectionLock(platform, handle, async current => {
           globalThis.SMZDirectoryTrace?.emit('directory.commit.current', {...globalThis.SMZDirectoryTrace.snapshot(current),traceId:message.traceId});
           if (!current) return { error:'保存済みの収集状態が見つかりません' };
+          if (popupCommit && current.collectionId !== message.collectionId) return {error:'収集状態が変更されています。画面を開き直してください'};
           if (['collecting','awaiting_confirmation'].includes(current.status)) return { error:'収集中は保存先フォルダを変更できません' };
           if (current.archive?.status === 'archiving') return { error:'ZIP保存中は保存先フォルダを変更できません' };
           const expectedKey = current.archive?.saveDirectoryKey || current.preferredSaveDirectoryKey || null;
